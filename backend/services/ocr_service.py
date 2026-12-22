@@ -23,6 +23,29 @@ from core.config import settings
 logger = logging.getLogger(__name__)
 
 
+_REDACT_PATTERNS = (
+    (re.compile(r"AIza[0-9A-Za-z_-]{16,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"sb_(?:secret|publishable)_[0-9A-Za-z_-]+"), "[REDACTED_SUPABASE_KEY]"),
+    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "[REDACTED_JWT]"),
+    (re.compile(r"(?i)(bearer\s+)[0-9A-Za-z._-]+"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)([?&](?:api_?key|key|token|secret)=)[^&\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(x-goog-api-key['\"]?\s*[:=]\s*['\"]?)[^'\"\s,}]+"), r"\1[REDACTED]"),
+)
+
+
+def sanitize_ocr_log_text(raw: object, max_len: int = 500) -> str:
+    """Sanitize raw error/payload text before storing in staging or writing logs."""
+    if raw is None:
+        return ""
+    text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+    for pattern, replacement in _REDACT_PATTERNS:
+        text = pattern.sub(replacement, text)
+    text = " ".join(text.split())
+    if len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text
+
+
 def _parse_gemini_text_parts(parts: list[dict]) -> object:
   text = "".join(
     part.get("text", "")
@@ -221,6 +244,14 @@ class OCRService:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.model}:generateContent"
         )
+        self.last_error_info: Optional[dict] = None
+
+    def _set_error(self, stage: str, reason: str, raw_excerpt: object = None) -> None:
+        self.last_error_info = {
+            "stage": stage,
+            "reason": sanitize_ocr_log_text(reason, max_len=300),
+            "sanitized_excerpt": sanitize_ocr_log_text(raw_excerpt, max_len=500),
+        }
 
     def extract_from_bytes(
         self, image_bytes: bytes, mime_type: str = "image/jpeg"
@@ -229,8 +260,10 @@ class OCRService:
         Kirim bytes gambar ke Gemini Vision, return parsed receipts atau None.
         Sync (non-async) karena dipanggil dari RQ worker.
         """
+        self.last_error_info = None
         if not self.api_key:
             logger.error("GEMINI_API_KEY tidak dikonfigurasi")
+            self._set_error("config", "GEMINI_API_KEY tidak dikonfigurasi")
             return None
 
         b64 = base64.b64encode(image_bytes).decode("utf-8")
@@ -265,8 +298,16 @@ class OCRService:
                 )
                 resp.raise_for_status()
                 data = resp.json()
+        except httpx.HTTPStatusError as e:
+            safe_body = sanitize_ocr_log_text(e.response.text if e.response else str(e))
+            reason = f"Gemini HTTP {e.response.status_code if e.response else 'error'}"
+            logger.error("%s: %s", reason, safe_body)
+            self._set_error("gemini_http", reason, safe_body)
+            return None
         except Exception as e:
-            logger.error(f"Gemini API error: {e}")
+            safe_err = sanitize_ocr_log_text(str(e))
+            logger.error("Gemini API error: %s", safe_err)
+            self._set_error("gemini_http", f"Gemini API error: {safe_err}", safe_err)
             return None
 
         try:
@@ -279,16 +320,20 @@ class OCRService:
             elif isinstance(parsed, list):
                 return parsed
             else:
-                logger.error(f"OCR unexpected type: {type(parsed)}")
+                logger.error("OCR unexpected type: %s", type(parsed))
+                self._set_error("gemini_parse", f"Unexpected JSON root type: {type(parsed).__name__}", data)
                 return None
-        except (KeyError, json.JSONDecodeError, IndexError) as e:
-            logger.error(f"OCR parse error: {e} | raw: {data}")
+        except (KeyError, json.JSONDecodeError, IndexError, TypeError) as e:
+            safe_excerpt = sanitize_ocr_log_text(data)
+            logger.error("OCR parse error: %s | excerpt: %s", sanitize_ocr_log_text(str(e)), safe_excerpt)
+            self._set_error("gemini_parse", f"OCR parse error: {e}", safe_excerpt)
             return None
 
     def extract_from_url(self, photo_url: str) -> Optional[List[dict]]:
         """
         Download foto dari URL lalu extract. Sync.
         """
+        self.last_error_info = None
         try:
             with httpx.Client(timeout=30) as client:
                 resp = client.get(photo_url)
@@ -296,7 +341,9 @@ class OCRService:
                 image_bytes = resp.content
                 mime_type = resp.headers.get("content-type", "image/jpeg")
         except Exception as e:
-            logger.error(f"Download foto gagal: {e}")
+            safe_err = sanitize_ocr_log_text(str(e))
+            logger.error("Download foto gagal: %s", safe_err)
+            self._set_error("download", f"Download foto gagal: {safe_err}", safe_err)
             return None
 
         return self.extract_from_bytes(image_bytes, mime_type)

@@ -35,6 +35,34 @@ _NON_FOOD_INDICATORS = re.compile(
 )
 
 
+def _init_price_metadata(item: Dict[str, Any]) -> None:
+    """Preserve original explicit OCR price separately from derived/normalized unit price."""
+    if "raw_ocr_unit_price" not in item:
+        is_explicit = item.get("price_is_explicit")
+        raw_val = item.get("harga_satuan")
+        if is_explicit is True and raw_val is not None:
+            item["raw_ocr_unit_price"] = _to_float(raw_val, 0.0)
+        else:
+            item["raw_ocr_unit_price"] = None
+
+    has_raw = item.get("raw_ocr_unit_price") is not None
+    item.setdefault("derived_unit_price", None)
+    if item.get("price_source") not in ("ocr_explicit", "derived_from_subtotal", "user_override", "none"):
+        item["price_source"] = "ocr_explicit" if has_raw else "none"
+    item["price_is_explicit"] = item["price_source"] == "ocr_explicit" and has_raw
+
+
+def _mark_derived_price(item: Dict[str, Any], derived_price: float) -> float:
+    """Record a computed/adjusted unit price without overwriting raw_ocr_unit_price."""
+    val = float(derived_price)
+    item["harga_satuan"] = val
+    item["derived_unit_price"] = val
+    if item.get("price_source") != "user_override":
+        item["price_source"] = "derived_from_subtotal"
+        item["price_is_explicit"] = False
+    return val
+
+
 def _to_float(val: Any, default: float = 0.0) -> float:
     try:
         return float(val)
@@ -135,7 +163,7 @@ def _normalize_packaging_and_metrics(item: Dict[str, Any], nama: str, kategori: 
             item["qty"] = 1.0
             item["satuan"] = container_unit
             if sub > 0:
-                item["harga_satuan"] = round(sub)
+                _mark_derived_price(item, round(sub))
         return
 
     # B. BAHAN PANGAN / MASAKAN DAPUR
@@ -148,7 +176,7 @@ def _normalize_packaging_and_metrics(item: Dict[str, Any], nama: str, kategori: 
                 item["qty"] = real_qty
                 item["satuan"] = target_unit
                 if sub > 0:
-                    item["harga_satuan"] = round(sub / real_qty)
+                    _mark_derived_price(item, round(sub / real_qty))
         return
 
     # Kasus: Kemasan pabrik kecil (Kecap 520ml, Saus 340ml, Mama Lemon, Sabun, dll)
@@ -161,7 +189,7 @@ def _normalize_packaging_and_metrics(item: Dict[str, Any], nama: str, kategori: 
         item["qty"] = 1.0
         item["satuan"] = container_unit
         if sub > 0:
-            item["harga_satuan"] = round(sub)
+            _mark_derived_price(item, round(sub))
 
 
 def _normalize_loose_produce(item: Dict[str, Any]) -> None:
@@ -188,13 +216,13 @@ def _normalize_loose_produce(item: Dict[str, Any]) -> None:
         item["qty"] = round(qty * 0.1, 3)
         item["satuan"] = "kg"
         if sub > 0 and item["qty"] > 0:
-            item["harga_satuan"] = round(sub / item["qty"])
+            _mark_derived_price(item, round(sub / item["qty"]))
 
     elif unit in _WEIGHT_SMALL_UNITS and qty >= 100:
         item["qty"] = round(qty / 1000.0, 3)
         item["satuan"] = "kg"
         if sub > 0 and item["qty"] > 0:
-            item["harga_satuan"] = round(sub / item["qty"])
+            _mark_derived_price(item, round(sub / item["qty"]))
 
 
 def _normalize_borongan(item: Dict[str, Any]) -> None:
@@ -211,7 +239,7 @@ def _normalize_borongan(item: Dict[str, Any]) -> None:
             item["satuan"] = "bks"
         elif unit not in _CONTAINER_FORMS and unit not in ("kg", "ons"):
             item["satuan"] = item.get("satuan") or "bks"
-        item["harga_satuan"] = round(sub)
+        _mark_derived_price(item, round(sub))
 
 
 def reconcile_row_math(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -242,6 +270,10 @@ def reconcile_row_math(item: Dict[str, Any]) -> Dict[str, Any]:
             item["qty"] = 1.0
         item["harga_satuan"] = 0.0
         item["subtotal"] = 0.0
+        if item.get("raw_ocr_unit_price") is None:
+            item["derived_unit_price"] = 0.0
+            item["price_source"] = "none"
+            item["price_is_explicit"] = False
         return item
 
     # Skenario 1: Qty Kosong/0, tetapi Harga Satuan dan Subtotal ada
@@ -254,8 +286,7 @@ def reconcile_row_math(item: Dict[str, Any]) -> Dict[str, Any]:
     # Skenario 2: Harga Satuan kosong/0 (atau null), Subtotal & Qty ada
     # Pola nota pasar tradisional: kasir cuma nulis subtotal baris (misal: 0.5 kg -> 15.500)
     elif harga <= 0 and sub > 0 and qty > 0:
-        item["harga_satuan"] = round(sub / qty)
-        harga = item["harga_satuan"]
+        harga = _mark_derived_price(item, round(sub / qty))
 
     # Skenario 3: Subtotal kosong/0, Harga Satuan & Qty ada
     # Kasir lupa mencantumkan subtotal baris
@@ -270,16 +301,17 @@ def reconcile_row_math(item: Dict[str, Any]) -> Dict[str, Any]:
             f"{nama}: kolom harga dan subtotal tertukar. "
             f"Disesuaikan menjadi {qty} x Rp {int(sub):,} = Rp {int(harga):,}"
         )
-        item["harga_satuan"] = round(sub)
-        item["subtotal"] = round(harga)
-        harga, sub = item["harga_satuan"], item["subtotal"]
+        new_harga = round(sub)
+        new_sub = round(harga)
+        harga = _mark_derived_price(item, new_harga)
+        item["subtotal"] = new_sub
+        sub = new_sub
 
     # Skenario 5: Kasir menyalin Subtotal ke Kolom Harga Satuan
     # Contoh: Bawang Merah 0.5 kg, harga = 14.500, subtotal = 14.500
     # Jika qty != 1.0 dan harga == subtotal, 14.500 adalah subtotal, bukan harga per kg!
     elif qty > 0 and qty != 1.0 and sub > 0 and abs(harga - sub) < 1.0:
-        item["harga_satuan"] = round(sub / qty)
-        harga = item["harga_satuan"]
+        harga = _mark_derived_price(item, round(sub / qty))
 
     # Skenario 6: Satuan Gram dengan Harga Satuan Tercantum per Kilogram
     # Contoh: Cabai 250 gram, harga = 60.000, subtotal = 15.000
@@ -301,15 +333,17 @@ def reconcile_row_math(item: Dict[str, Any]) -> Dict[str, Any]:
                 f"tetapi subtotal nota = Rp {actual:,}"
             )
             # Prioritaskan kas riil keluar (subtotal nota), hitung harga satuan riil
-            item["harga_satuan"] = round(sub / qty)
-            harga = item["harga_satuan"]
+            harga = _mark_derived_price(item, round(sub / qty))
 
     # Skenario 8: Borongan / Paket / Jasa
     if "borongan" in nama.lower() or "paket" in nama.lower():
-        item["qty"] = 1.0
+        qty = 1.0
         item["satuan"] = "paket"
-        item["harga_satuan"] = round(sub)
-        item["subtotal"] = round(sub)
+        sub = round(sub)
+        if item.get("raw_ocr_unit_price") is None or round(sub) != round(_to_float(item.get("raw_ocr_unit_price"), -1)):
+            harga = _mark_derived_price(item, sub)
+        else:
+            harga = round(sub)
 
     item["qty"] = qty
     item["harga_satuan"] = harga
@@ -324,6 +358,8 @@ def normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
     """
     if not item:
         return item
+
+    _init_price_metadata(item)
 
     nama = str(item.get("nama_item") or "")
     kategori = item.get("kategori")
@@ -340,6 +376,9 @@ def normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
     _normalize_loose_produce(item)
     _normalize_borongan(item)
     reconcile_row_math(item)
+
+    if item.get("raw_ocr_unit_price") is None and item.get("price_source") not in ("derived_from_subtotal", "user_override"):
+        item["price_is_explicit"] = False
 
     return item
 

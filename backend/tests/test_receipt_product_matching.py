@@ -47,6 +47,19 @@ class ReceiptProductMatchingTests(unittest.TestCase):
         self.assertEqual(result["product_id"], "product-1")
         self.assertFalse(result["needs_confirmation"])
 
+    def test_generic_buah_never_auto_maps_to_pear(self):
+        result = fuzzy_resolve_product(
+            "BUAH",
+            "tenant-1",
+            None,
+            products_cache=[{"id": "pear-1", "name": "PEAR", "unit": "biji"}],
+            aliases_cache=[],
+        )
+
+        self.assertIsNone(result["product_id"])
+        self.assertTrue(result["needs_confirmation"])
+        self.assertEqual(result["product_name"], "BUAH")
+
 
 if __name__ == "__main__":
     unittest.main()

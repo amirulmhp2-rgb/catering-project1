@@ -15,6 +15,9 @@ interface UnmappedItem {
   subtotal: string;
   needs_confirmation: boolean;
   price_is_explicit?: boolean | null;
+  raw_ocr_unit_price?: string | null;
+  derived_unit_price?: string | null;
+  price_source?: "ocr_explicit" | "derived_from_subtotal" | "user_override" | "none" | string;
   is_cancelled?: boolean;
   is_skipped?: boolean;
   skip_reason?: string | null;
@@ -660,7 +663,10 @@ export function TabPemetaanBahan({
                             <div>
                               <p className="font-semibold text-gray-900 text-sm">{item.ocr_nama_asli || item.product_name}</p>
                               <p className="text-xs text-gray-500 mt-0.5">
-                                {item.qty} <strong className="text-gray-700">{item.unit}</strong> {item.price_is_explicit !== true ? `· ${fmtRp(item.subtotal)}` : `× ${fmtRp(item.price)} = ${fmtRp(item.subtotal)}`}
+                                {item.qty} <strong className="text-gray-700">{item.unit}</strong>{" "}
+                                {item.price_source === "derived_from_subtotal" || item.price_is_explicit !== true
+                                  ? `· ${fmtRp(item.subtotal)}${Number(item.derived_unit_price || item.price) > 0 ? ` (hitung ${fmtRp(item.derived_unit_price || item.price)}/${item.unit})` : ""}`
+                                  : `× ${fmtRp(item.raw_ocr_unit_price ?? item.price)} = ${fmtRp(item.subtotal)}`}
                               </p>
                             </div>
                           </div>
@@ -897,7 +903,10 @@ export function TabPemetaanBahan({
                         <div>
                           <p className="font-semibold text-gray-900 text-sm">{item.ocr_nama_asli || item.product_name}</p>
                           <p className="text-xs text-gray-500 mt-0.5">
-                            {item.qty} <strong className="text-gray-700">{item.unit}</strong> {item.price_is_explicit !== true ? `· ${fmtRp(item.subtotal)}` : `× ${fmtRp(item.price)} = ${fmtRp(item.subtotal)}`}
+                            {item.qty} <strong className="text-gray-700">{item.unit}</strong>{" "}
+                            {item.price_source === "derived_from_subtotal" || item.price_is_explicit !== true
+                              ? `· ${fmtRp(item.subtotal)}${Number(item.derived_unit_price || item.price) > 0 ? ` (hitung ${fmtRp(item.derived_unit_price || item.price)}/${item.unit})` : ""}`
+                              : `× ${fmtRp(item.raw_ocr_unit_price ?? item.price)} = ${fmtRp(item.subtotal)}`}
                             <span className="ml-2 text-green-600 font-semibold text-xs uppercase tracking-wide">✓ Dikenali</span>
                           </p>
                         </div>

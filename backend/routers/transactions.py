@@ -644,12 +644,20 @@ def get_unmapped_items(
         # Extract all transaction IDs to batch-query their items
         trx_ids = [trx["id"] for trx in trx_list if "id" in trx]
         if trx_ids:
-            items_resp = (
-                supabase.table("transaction_items")
-                .select("id, transaction_id, product_name, ocr_nama_asli, qty, unit, price, subtotal, price_is_explicit, needs_confirmation, packaging_value, packaging_unit, product_id, is_cancelled, is_skipped, skip_reason")
-                .in_("transaction_id", trx_ids)
-                .execute()
-            )
+            try:
+                items_resp = (
+                    supabase.table("transaction_items")
+                    .select("id, transaction_id, product_name, ocr_nama_asli, qty, unit, price, raw_ocr_unit_price, derived_unit_price, price_source, subtotal, price_is_explicit, needs_confirmation, packaging_value, packaging_unit, product_id, is_cancelled, is_skipped, skip_reason")
+                    .in_("transaction_id", trx_ids)
+                    .execute()
+                )
+            except Exception:
+                items_resp = (
+                    supabase.table("transaction_items")
+                    .select("id, transaction_id, product_name, ocr_nama_asli, qty, unit, price, subtotal, price_is_explicit, needs_confirmation, packaging_value, packaging_unit, product_id, is_cancelled, is_skipped, skip_reason")
+                    .in_("transaction_id", trx_ids)
+                    .execute()
+                )
             items_list = getattr(items_resp, "data", None) or []
 
             # Group items by transaction_id
@@ -1517,6 +1525,8 @@ def update_transaction_items_bulk(
             "unit": str(satuan),
             "price": str(harga_dec),
             "price_is_explicit": True,
+            "derived_unit_price": None,
+            "price_source": "user_override",
             "is_skipped": False,
             "skip_reason": None,
             "subtotal": str(subtotal),
@@ -1525,8 +1535,14 @@ def update_transaction_items_bulk(
     # 2. Delete existing items
     supabase.table("transaction_items").delete().eq("transaction_id", trx_id).execute()
 
-    # 3. Insert new items
-    supabase.table("transaction_items").insert(new_items).execute()
+    # 3. Insert new items (fallback if price_source columns not migrated yet)
+    try:
+        supabase.table("transaction_items").insert(new_items).execute()
+    except Exception:
+        for ni in new_items:
+            ni.pop("derived_unit_price", None)
+            ni.pop("price_source", None)
+        supabase.table("transaction_items").insert(new_items).execute()
 
     # 4. Update Header Transaksi
     supabase.table("transactions").update({
@@ -1605,6 +1621,8 @@ def update_transaction_item(
         "qty": str(qty_dec),
         "price": str(harga_dec),
         "price_is_explicit": True,
+        "derived_unit_price": None,
+        "price_source": "user_override",
         "is_cancelled": False,
         "is_skipped": False,
         "skip_reason": None,
@@ -1622,13 +1640,24 @@ def update_transaction_item(
     if "unit" in body:
         item_update["unit"] = body["unit"]
 
-    item_resp = (
-        supabase.table("transaction_items")
-        .update(item_update)
-        .eq("id", item_id)
-        .eq("transaction_id", trx_id)
-        .execute()
-    )
+    try:
+        item_resp = (
+            supabase.table("transaction_items")
+            .update(item_update)
+            .eq("id", item_id)
+            .eq("transaction_id", trx_id)
+            .execute()
+        )
+    except Exception:
+        item_update.pop("derived_unit_price", None)
+        item_update.pop("price_source", None)
+        item_resp = (
+            supabase.table("transaction_items")
+            .update(item_update)
+            .eq("id", item_id)
+            .eq("transaction_id", trx_id)
+            .execute()
+        )
     updated_item = (getattr(item_resp, "data", None) or [{}])[0]
 
     # Recalculate total semua items
@@ -1656,6 +1685,76 @@ def update_transaction_item(
             "subtotal": str(subtotal),
         },
         "new_total": str(new_total.quantize(Decimal("0.01"))),
+    }
+
+
+# ─── POST /transactions/{trx_id}/reprocess ────────────────────────────────────
+
+@router.post(
+    "/{trx_id}/reprocess",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_role(["owner", "admin", "akuntan"]))],
+)
+async def reprocess_photo_transaction(
+    trx_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """
+    Proses ulang transaksi foto lama (misal gagal sebelum JSON parser multi-part diperbarui).
+    Menggunakan `photo_url` yang sudah tersimpan di transaksi.
+    """
+    supabase = get_supabase()
+    trx_resp = (
+        supabase.table("transactions")
+        .select("id, tenant_id, photo_url, status, is_locked")
+        .eq("id", trx_id)
+        .eq("tenant_id", current_user.tenant_id)
+        .limit(1)
+        .execute()
+    )
+    rows = getattr(trx_resp, "data", None) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Transaksi tidak ditemukan")
+
+    trx = rows[0]
+    if trx.get("is_locked"):
+        raise HTTPException(status_code=403, detail="Transaksi terkunci")
+
+    photo_url = (trx.get("photo_url") or "").strip()
+    if not photo_url:
+        raise HTTPException(status_code=422, detail="Transaksi ini tidak memiliki photo_url untuk diproses ulang")
+
+    supabase.table("transactions").update({
+        "status": "processing",
+        "notes": None,
+    }).eq("id", trx_id).eq("tenant_id", current_user.tenant_id).execute()
+
+    try:
+        supabase.table("receipt_ocr_staging").update({
+            "status": "received",
+            "anomaly_detail": None,
+        }).eq("source_transaction_id", trx_id).execute()
+    except Exception:
+        pass
+
+    telegram_id: int = current_user.telegram_id or 0
+    background_tasks.add_task(
+        run_ocr_in_background,
+        trx_id,
+        photo_url,
+        current_user.tenant_id,
+        telegram_id,
+        None,
+        None,
+    )
+
+    return {
+        "success": True,
+        "data": {
+            "transaction_id": trx_id,
+            "status": "processing",
+        },
     }
 
 

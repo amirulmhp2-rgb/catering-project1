@@ -71,7 +71,12 @@ class ValidationService:
 
         # ─── 2. Anomali harga item ───────────────────────────────────
         for item in items:
-            if item.get("is_skipped") or item.get("price_is_explicit") is not True:
+            is_explicit = (
+                item.get("price_source") in ("ocr_explicit", "user_override")
+                if item.get("price_source")
+                else (item.get("price_is_explicit") is True)
+            )
+            if item.get("is_skipped") or not is_explicit:
                 continue
             product_id = item.get("product_id")
             if not product_id:
@@ -123,10 +128,15 @@ class ValidationService:
         from services.receipt_item_normalizer import is_suspicious_unit_price
 
         for item in items:
-            if item.get("is_skipped") or item.get("price_is_explicit") is not True:
+            is_explicit = (
+                item.get("price_source") in ("ocr_explicit", "user_override")
+                if item.get("price_source")
+                else (item.get("price_is_explicit") is True)
+            )
+            if item.get("is_skipped") or not is_explicit:
                 continue
             unit = str(item.get("unit", "pcs"))
-            price = item.get("price", 0)
+            price = item.get("raw_ocr_unit_price") if item.get("raw_ocr_unit_price") is not None else item.get("price", 0)
             if is_suspicious_unit_price(unit, price):
                 pname = item.get("product_name", "?")
                 flags.append(f"unit_price_suspicious:{pname}")
@@ -137,11 +147,17 @@ class ValidationService:
 
         # ─── 5. Harga satuan × qty ≠ subtotal per item ─────────────────
         for item in items:
-            if item.get("is_skipped") or item.get("price_is_explicit") is not True:
+            is_explicit = (
+                item.get("price_source") in ("ocr_explicit", "user_override")
+                if item.get("price_source")
+                else (item.get("price_is_explicit") is True)
+            )
+            if item.get("is_skipped") or not is_explicit:
                 continue
             try:
                 item_qty = Decimal(str(item.get("qty", 0)))
-                item_price = Decimal(str(item.get("price", 0)))
+                raw_p = item.get("raw_ocr_unit_price")
+                item_price = Decimal(str(raw_p if raw_p is not None else item.get("price", 0)))
                 item_sub = Decimal(str(item.get("subtotal", 0)))
                 if item_qty > 0 and item_price > 0 and item_sub > 0:
                     expected = item_qty * item_price

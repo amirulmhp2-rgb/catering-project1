@@ -297,8 +297,23 @@ def process_ocr_job(
         ocr_results: Optional[List[Dict]] = ocr_svc.extract_from_url(photo_url)
 
     if ocr_results is None:
-        _fail("OCR gagal — foto tidak dapat dibaca")
-        _update_batch_counter(batch_id, [trx_id], tenant_id, telegram_id, bot_token, supabase, success=False, error="OCR gagal")
+        err_info = getattr(ocr_svc, "last_error_info", None) or {}
+        err_reason = err_info.get("reason") or "OCR gagal — foto tidak dapat dibaca"
+        try:
+            supabase.table("receipt_ocr_staging").update({
+                "status": "failed",
+                "raw_response": {
+                    "error": err_reason,
+                    "stage": err_info.get("stage") or "unknown",
+                    "sanitized_excerpt": err_info.get("sanitized_excerpt") or "",
+                },
+                "anomaly_detail": err_reason[:500],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("source_transaction_id", trx_id).neq("status", "parse_anomaly").execute()
+        except Exception as e_stg:
+            logger.warning(f"Gagal menyimpan diagnosa gagal OCR staging [{trx_id}]: {e_stg}")
+        _fail(err_reason)
+        _update_batch_counter(batch_id, [trx_id], tenant_id, telegram_id, bot_token, supabase, success=False, error=err_reason)
         return
 
     if not isinstance(ocr_results, list):
@@ -542,6 +557,30 @@ def process_ocr_job(
             })
 
         items_ocr = normalize_ocr_items(standardized_items)
+        try:
+            staging_normalized_items = [
+                {
+                    "raw_name": it.get("nama_item"),
+                    "qty": it.get("qty"),
+                    "satuan": it.get("satuan"),
+                    "raw_ocr_unit_price": it.get("raw_ocr_unit_price"),
+                    "derived_unit_price": it.get("derived_unit_price"),
+                    "price_source": it.get("price_source"),
+                    "price_is_explicit": it.get("price_is_explicit"),
+                    "subtotal": it.get("subtotal"),
+                    "is_cancelled": bool(it.get("is_cancelled", False)),
+                    "is_zero_amount": bool(it.get("is_zero_amount", False)),
+                }
+                for it in items_ocr
+            ]
+            if idx < len(ocr_results) and isinstance(ocr_results[idx], dict):
+                ocr_results[idx]["normalized_price_rows"] = staging_normalized_items
+                supabase.table("receipt_ocr_staging").update({
+                    "normalized_response": ocr_results,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }).eq("source_transaction_id", trx_id).execute()
+        except Exception as e_stg_norm:
+            logger.warning(f"Gagal memperbarui normalized price rows ke staging [{trx_id}]: {e_stg_norm}")
         total_sum = Decimal("0")
         products_cache = get_products_cache(tenant_id, supabase)
         aliases_cache = get_aliases_cache(tenant_id, supabase)
@@ -670,6 +709,9 @@ def process_ocr_job(
                 "ocr_nama_asli": nama_asli,
                 "needs_confirmation": needs_confirm,
                 "price_is_explicit": item.get("price_is_explicit"),
+                "raw_ocr_unit_price": str(item["raw_ocr_unit_price"]) if item.get("raw_ocr_unit_price") is not None else None,
+                "derived_unit_price": str(item["derived_unit_price"]) if item.get("derived_unit_price") is not None else None,
+                "price_source": item.get("price_source") or "none",
                 "is_cancelled": bool(item.get("is_cancelled", False)),
                 "is_skipped": is_skipped,
                 "skip_reason": skip_reason,
@@ -709,6 +751,10 @@ def process_ocr_job(
                         if "ocr_nama_asli" in str(e_ind) or "needs_confirmation" in str(e_ind):
                             payload.pop("ocr_nama_asli", None)
                             payload.pop("needs_confirmation", None)
+                        if any(column in str(e_ind) for column in ("raw_ocr_unit_price", "derived_unit_price", "price_source")):
+                            payload.pop("raw_ocr_unit_price", None)
+                            payload.pop("derived_unit_price", None)
+                            payload.pop("price_source", None)
                         if any(column in str(e_ind) for column in ("price_is_explicit", "is_cancelled", "is_skipped", "skip_reason")):
                             payload.pop("price_is_explicit", None)
                             payload.pop("is_cancelled", None)
@@ -945,12 +991,20 @@ def _send_batch_complete(
 
     items_by_trx = defaultdict(list)
     if trx_ids:
-        items_resp = (
-            supabase.table("transaction_items")
-            .select("transaction_id, product_name, ocr_nama_asli, qty, unit, price, price_is_explicit, subtotal, needs_confirmation, is_skipped, skip_reason")
-            .in_("transaction_id", trx_ids)
-            .execute()
-        )
+        try:
+            items_resp = (
+                supabase.table("transaction_items")
+                .select("transaction_id, product_name, ocr_nama_asli, qty, unit, price, raw_ocr_unit_price, derived_unit_price, price_source, price_is_explicit, subtotal, needs_confirmation, is_skipped, skip_reason")
+                .in_("transaction_id", trx_ids)
+                .execute()
+            )
+        except Exception:
+            items_resp = (
+                supabase.table("transaction_items")
+                .select("transaction_id, product_name, ocr_nama_asli, qty, unit, price, price_is_explicit, subtotal, needs_confirmation, is_skipped, skip_reason")
+                .in_("transaction_id", trx_ids)
+                .execute()
+            )
         for item in (getattr(items_resp, "data", None) or []):
             items_by_trx[item["transaction_id"]].append(item)
 
@@ -1019,22 +1073,51 @@ def _send_batch_complete(
                 seen_render_keys.add(render_key)
                 unique_items.append(it)
 
+        seen_render_keys = set()
+        unique_items = []
+        for it in items_by_trx.get(tid, []):
+            render_key = (
+                str(it.get("ocr_nama_asli") or it.get("product_name") or "").strip().casefold(),
+                str(it.get("qty") or ""),
+                str(it.get("unit") or "pcs").strip().casefold(),
+                str(it.get("raw_ocr_unit_price") if it.get("raw_ocr_unit_price") is not None else it.get("price") or ""),
+                str(it.get("subtotal") or ""),
+                bool(it.get("is_skipped")),
+            )
+            if render_key not in seen_render_keys:
+                seen_render_keys.add(render_key)
+                unique_items.append(it)
+
         detail_lines = []
+        for it in unique_items:
         for it in unique_items:
             nama = _esc_worker(it.get("ocr_nama_asli") or it.get("product_name", "?"))
             qty_val = float(it.get("qty", 0))
             q = _display_qty_for_notif(qty_val, it.get("unit", "pcs"))
             sat = _esc_worker(it.get("unit", "pcs"))
-            price_val = float(it.get("price", 0))
+            price_source = it.get("price_source")
+            raw_ocr_val = it.get("raw_ocr_unit_price")
+            derived_raw_val = it.get("derived_unit_price")
+            price_val = float(raw_ocr_val if raw_ocr_val is not None else (it.get("price") or 0))
+            derived_val = float(derived_raw_val if derived_raw_val is not None else (it.get("price") or 0))
             sub_val = float(it.get("subtotal", 0))
             harga = _esc_worker(_fmt_rp_worker(price_val))
+            derived_harga = _esc_worker(_fmt_rp_worker(derived_val))
             sub = _esc_worker(_fmt_rp_worker(sub_val))
+            is_explicit_row = (
+                price_source in ("ocr_explicit", "user_override")
+                if price_source
+                else (it.get("price_is_explicit") is True)
+            )
             if it.get("is_skipped"):
                 reason = "dibatalkan" if it.get("skip_reason") == "cancelled" else "nilai Rp 0/tidak terbaca"
                 detail_lines.append(f"   Dilewati ({reason}): {q} {sat} · {nama}")
-            elif it.get("price_is_explicit") is not True:
+            elif not is_explicit_row:
                 mark = " ❓" if is_mapping_required(it) else ""
-                detail_lines.append(f"   {q} {sat} · {nama} — {sub}{mark}")
+                if derived_val > 0 and sub_val > 0:
+                    detail_lines.append(f"   {q} {sat} · {nama} — {sub} (hitung {derived_harga}/{sat}){mark}")
+                else:
+                    detail_lines.append(f"   {q} {sat} · {nama} — {sub}{mark}")
             elif qty_val == 1.0 and sat in ("pcs", "bks", "karung") and price_val == sub_val and sub_val >= 100000:
                 mark = " ❓" if is_mapping_required(it) else ""
                 detail_lines.append(f"   {nama}: {sub} (borongan){mark}")
@@ -1047,10 +1130,22 @@ def _send_batch_complete(
         lines.extend(visible_lines)
         rendered_item_count += len(visible_lines)
         omitted_items += len(detail_lines) - len(visible_lines)
+        available_slots = max(0, 20 - rendered_item_count)
+        visible_lines = detail_lines[:available_slots]
+        lines.extend(visible_lines)
+        rendered_item_count += len(visible_lines)
+        omitted_items += len(detail_lines) - len(visible_lines)
 
         # Tampilkan peringatan integritas jika ada
         trx_notes = trx.get("notes") or ""
         if trx_notes and ("[MATH]" in trx_notes or "[UNCLEAR]" in trx_notes or "[OCR]" in trx_notes):
+            flag_parts = [
+                part.strip()
+                for part in trx_notes.split(";")
+                if any(tag in part for tag in ("[MATH]", "[UNCLEAR]", "[OCR]"))
+            ]
+            flag_detail = _esc_worker("; ".join(flag_parts)[:220])
+            lines.append(f"   ⚠️ <i>Peringatan: {flag_detail or 'ada ketidakcocokan hitung/tulisan tidak jelas'}</i>")
             flag_parts = [
                 part.strip()
                 for part in trx_notes.split(";")
