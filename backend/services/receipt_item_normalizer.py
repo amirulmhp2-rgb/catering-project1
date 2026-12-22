@@ -165,10 +165,24 @@ def _normalize_packaging_and_metrics(item: Dict[str, Any], nama: str, kategori: 
 
 
 def _normalize_loose_produce(item: Dict[str, Any]) -> None:
-    """Normalisasi komoditas curah pasar segar (ons/gram ke kg)."""
+    """Normalisasi komoditas curah pasar segar (ons/gram ke kg, dan pecahan <1 tanpa satuan)."""
     unit = _unit_lower(item.get("satuan"))
     qty = _to_float(item.get("qty"), 0.0)
     sub = _to_float(item.get("subtotal"), 0.0)
+    is_kemasan = bool(item.get("is_kemasan_pabrik", False))
+    nama = str(item.get("nama_item") or "")
+    kategori = item.get("kategori")
+
+    # Di nota pasar tradisional, pecahan 1/2, 1/4, 3/4 tanpa satuan eksplisit
+    # pada bahan pangan curah (misal Kacang Tanah 1/2, Bawang Merah 1/2) berarti kg.
+    if (
+        not is_kemasan
+        and not _is_non_food_item(nama, kategori)
+        and unit in ("pcs", "")
+        and 0 < qty < 1
+    ):
+        item["satuan"] = "kg"
+        unit = "kg"
 
     if unit == "ons" and qty > 0:
         item["qty"] = round(qty * 0.1, 3)
