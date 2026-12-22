@@ -1065,21 +1065,6 @@ def _send_batch_complete(
                 str(it.get("ocr_nama_asli") or it.get("product_name") or "").strip().casefold(),
                 str(it.get("qty") or ""),
                 str(it.get("unit") or "pcs").strip().casefold(),
-                str(it.get("price") or ""),
-                str(it.get("subtotal") or ""),
-                bool(it.get("is_skipped")),
-            )
-            if render_key not in seen_render_keys:
-                seen_render_keys.add(render_key)
-                unique_items.append(it)
-
-        seen_render_keys = set()
-        unique_items = []
-        for it in items_by_trx.get(tid, []):
-            render_key = (
-                str(it.get("ocr_nama_asli") or it.get("product_name") or "").strip().casefold(),
-                str(it.get("qty") or ""),
-                str(it.get("unit") or "pcs").strip().casefold(),
                 str(it.get("raw_ocr_unit_price") if it.get("raw_ocr_unit_price") is not None else it.get("price") or ""),
                 str(it.get("subtotal") or ""),
                 bool(it.get("is_skipped")),
@@ -1089,7 +1074,6 @@ def _send_batch_complete(
                 unique_items.append(it)
 
         detail_lines = []
-        for it in unique_items:
         for it in unique_items:
             nama = _esc_worker(it.get("ocr_nama_asli") or it.get("product_name", "?"))
             qty_val = float(it.get("qty", 0))
@@ -1130,22 +1114,10 @@ def _send_batch_complete(
         lines.extend(visible_lines)
         rendered_item_count += len(visible_lines)
         omitted_items += len(detail_lines) - len(visible_lines)
-        available_slots = max(0, 20 - rendered_item_count)
-        visible_lines = detail_lines[:available_slots]
-        lines.extend(visible_lines)
-        rendered_item_count += len(visible_lines)
-        omitted_items += len(detail_lines) - len(visible_lines)
 
         # Tampilkan peringatan integritas jika ada
         trx_notes = trx.get("notes") or ""
         if trx_notes and ("[MATH]" in trx_notes or "[UNCLEAR]" in trx_notes or "[OCR]" in trx_notes):
-            flag_parts = [
-                part.strip()
-                for part in trx_notes.split(";")
-                if any(tag in part for tag in ("[MATH]", "[UNCLEAR]", "[OCR]"))
-            ]
-            flag_detail = _esc_worker("; ".join(flag_parts)[:220])
-            lines.append(f"   ⚠️ <i>Peringatan: {flag_detail or 'ada ketidakcocokan hitung/tulisan tidak jelas'}</i>")
             flag_parts = [
                 part.strip()
                 for part in trx_notes.split(";")
